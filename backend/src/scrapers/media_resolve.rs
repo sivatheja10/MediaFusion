@@ -156,7 +156,8 @@ async fn find_or_create_media_inner(
              WHERE LOWER(title) = LOWER($1) AND type = $2 \
              AND (year = $3 OR year = $4 OR year IS NULL) \
              AND (NOT $5 OR (NOT is_blocked AND EXISTS \
-                 (SELECT 1 FROM media_external_id WHERE media_id = media.id))) LIMIT 1",
+                 (SELECT 1 FROM media_external_id WHERE media_id = media.id))) \
+             ORDER BY EXISTS (SELECT 1 FROM media_external_id e WHERE e.media_id = media.id) DESC LIMIT 1",
         )
         .bind(title)
         .bind(media_type)
@@ -172,7 +173,8 @@ async fn find_or_create_media_inner(
             "SELECT id, title, year FROM media \
              WHERE LOWER(title) = LOWER($1) AND type = $2 \
              AND (NOT $3 OR (NOT is_blocked AND EXISTS \
-                 (SELECT 1 FROM media_external_id WHERE media_id = media.id))) LIMIT 1",
+                 (SELECT 1 FROM media_external_id WHERE media_id = media.id))) \
+             ORDER BY EXISTS (SELECT 1 FROM media_external_id e WHERE e.media_id = media.id) DESC LIMIT 1",
         )
         .bind(title)
         .bind(media_type)
@@ -185,6 +187,24 @@ async fn find_or_create_media_inner(
 
     if let Some((id, t, y)) = row {
         debug!("media_resolve: found existing media {id} for '{title}'");
+        if let Some(healed) = heal_stub(
+            pool,
+            http,
+            id,
+            title,
+            year,
+            is_series,
+            catalog_ids,
+            tmdb_api_key,
+            cinemeta_fallback_enabled,
+            anime_source_order,
+            metadata_primary_source,
+            false,
+        )
+        .await
+        {
+            return Some(healed);
+        }
         link_to_catalogs(pool, id, catalog_ids).await;
         return Some(MediaEntry {
             id,
@@ -238,6 +258,24 @@ async fn find_or_create_media_inner(
             && (!is_series || crate::parser::series_identity::series_editions_match(title, &t))
         {
             debug!("media_resolve: fuzzy match {id} (sim={sim}) for '{title}' → '{t}'");
+            if let Some(healed) = heal_stub(
+                pool,
+                http,
+                id,
+                title,
+                year,
+                is_series,
+                catalog_ids,
+                tmdb_api_key,
+                cinemeta_fallback_enabled,
+                anime_source_order,
+                metadata_primary_source,
+                false,
+            )
+            .await
+            {
+                return Some(healed);
+            }
             link_to_catalogs(pool, id, catalog_ids).await;
             return Some(MediaEntry {
                 id,
@@ -248,11 +286,13 @@ async fn find_or_create_media_inner(
     }
 
     // 3. External metadata lookup: TMDB → Cinemeta → anime providers.
-    if let Some(meta) = crate::scrapers::metadata::search_by_title_with_anime_primary(
+    match resolve_external(
+        pool,
         http,
         title,
         year,
         is_series,
+        catalog_ids,
         tmdb_api_key,
         cinemeta_fallback_enabled,
         anime_source_order,
@@ -260,96 +300,9 @@ async fn find_or_create_media_inner(
     )
     .await
     {
-        debug!(
-            "media_resolve: external match '{}' ({:?}) via {} for '{title}'",
-            meta.title, meta.year, meta.provider
-        );
-
-        // Check if this external_id is already in the DB (different local title).
-        let existing: Option<(i32,)> = sqlx::query_as(
-            "SELECT m.id FROM media m JOIN media_external_id mei ON mei.media_id = m.id \
-             WHERE mei.provider = $1 AND mei.external_id = $2 AND m.type = $3 LIMIT 1",
-        )
-        .bind(&meta.provider)
-        .bind(&meta.external_id)
-        .bind(media_type)
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten();
-
-        if let Some((media_id,)) = existing {
-            debug!("media_resolve: found existing media {media_id} via external_id");
-            link_to_catalogs(pool, media_id, catalog_ids).await;
-            return Some(MediaEntry {
-                id: media_id,
-                title: meta.title,
-                year: meta.year,
-            });
-        }
-
-        let match_meta = meta;
-        let mut normalized = crate::scrapers::metadata::fetch_normalized(
-            http,
-            &import_fetch_ctx(tmdb_api_key, None),
-            &match_meta.provider,
-            &match_meta.external_id,
-            is_series,
-        )
-        .await
-        .unwrap_or_else(|| crate::db::NormalizedMetadata {
-            media_type,
-            title: match_meta.title.clone(),
-            year: match_meta.year,
-            poster_url: match_meta.poster_url.clone(),
-            external_ids: vec![(match_meta.provider.clone(), match_meta.external_id.clone())],
-            ..Default::default()
-        });
-
-        if is_series {
-            normalized.title = crate::parser::series_identity::restore_series_edition(
-                &match_meta.title,
-                &normalized.title,
-            );
-        }
-
-        if normalized.adult {
-            debug!(
-                "media_resolve: skipping adult title '{}' ({}) for '{title}'",
-                normalized.title, match_meta.provider
-            );
-            return None;
-        }
-
-        if match_meta.provider == "tmdb"
-            && let Some(key) = tmdb_api_key
-            && normalized.external_id("imdb").is_none()
-            && let Some(iid) = crate::scrapers::metadata::imdb_id_from_tmdb(
-                http,
-                &match_meta.external_id,
-                is_series,
-                key,
-            )
-            .await
-        {
-            normalized.external_ids.push(("imdb".to_string(), iid));
-        }
-
-        let media_id =
-            crate::db::store_media(pool, &normalized, crate::db::StoreMediaOpts::default())
-                .await
-                .ok()?;
-
-        link_to_catalogs(pool, media_id.0, catalog_ids).await;
-        info!(
-            "media_resolve: created media {} from {} match for '{title}' → '{}'",
-            media_id.0, match_meta.provider, match_meta.title
-        );
-        return Some(MediaEntry {
-            id: media_id.0,
-            title: match_meta.title,
-            year: match_meta.year,
-        });
+        External::Found(entry) => return Some(entry),
+        External::Adult => return None,
+        External::NoMatch => {}
     }
 
     // 4. No external match — in strict mode, skip rather than creating junk.
@@ -378,6 +331,169 @@ async fn find_or_create_media_inner(
         id: media_id.0,
         title: title.to_string(),
         year,
+    })
+}
+
+/// Outcome of an external metadata lookup.
+pub enum External {
+    Found(MediaEntry),
+    Adult,
+    NoMatch,
+}
+
+/// Look a title up on TMDB/Cinemeta/anime providers and return the matching
+/// media row, creating it (with full metadata and IMDb id) when it is new.
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_external(
+    pool: &PgPool,
+    http: &reqwest::Client,
+    title: &str,
+    year: Option<i32>,
+    is_series: bool,
+    catalog_ids: &[&str],
+    tmdb_api_key: Option<&str>,
+    cinemeta_fallback_enabled: bool,
+    anime_source_order: &[String],
+    metadata_primary_source: &str,
+) -> External {
+    let media_type = if is_series {
+        MediaType::Series
+    } else {
+        MediaType::Movie
+    };
+    let Some(meta) = crate::scrapers::metadata::search_by_title_with_anime_primary(
+        http,
+        title,
+        year,
+        is_series,
+        tmdb_api_key,
+        cinemeta_fallback_enabled,
+        anime_source_order,
+        metadata_primary_source,
+    )
+    .await
+    else {
+        return External::NoMatch;
+    };
+    debug!(
+        "media_resolve: external match '{}' ({:?}) via {} for '{title}'",
+        meta.title, meta.year, meta.provider
+    );
+
+    // Check if this external_id is already in the DB (different local title).
+    let existing: Option<(i32,)> = sqlx::query_as(
+        "SELECT m.id FROM media m JOIN media_external_id mei ON mei.media_id = m.id \
+         WHERE mei.provider = $1 AND mei.external_id = $2 AND m.type = $3 LIMIT 1",
+    )
+    .bind(&meta.provider)
+    .bind(&meta.external_id)
+    .bind(media_type)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+
+    if let Some((media_id,)) = existing {
+        debug!("media_resolve: found existing media {media_id} via external_id");
+        link_to_catalogs(pool, media_id, catalog_ids).await;
+        return External::Found(MediaEntry {
+            id: media_id,
+            title: meta.title,
+            year: meta.year,
+        });
+    }
+
+    let match_meta = meta;
+    let mut normalized = crate::scrapers::metadata::fetch_normalized(
+        http,
+        &import_fetch_ctx(tmdb_api_key, None),
+        &match_meta.provider,
+        &match_meta.external_id,
+        is_series,
+    )
+    .await
+    .unwrap_or_else(|| crate::db::NormalizedMetadata {
+        media_type,
+        title: match_meta.title.clone(),
+        year: match_meta.year,
+        poster_url: match_meta.poster_url.clone(),
+        external_ids: vec![(match_meta.provider.clone(), match_meta.external_id.clone())],
+        ..Default::default()
+    });
+
+    if is_series {
+        normalized.title = crate::parser::series_identity::restore_series_edition(
+            &match_meta.title,
+            &normalized.title,
+        );
+    }
+
+    if normalized.adult {
+        debug!(
+            "media_resolve: skipping adult title '{}' ({}) for '{title}'",
+            normalized.title, match_meta.provider
+        );
+        return External::Adult;
+    }
+
+    if match_meta.provider == "tmdb"
+        && let Some(key) = tmdb_api_key
+        && normalized.external_id("imdb").is_none()
+        && let Some(iid) = crate::scrapers::metadata::imdb_id_from_tmdb(
+            http,
+            &match_meta.external_id,
+            is_series,
+            key,
+        )
+        .await
+    {
+        normalized.external_ids.push(("imdb".to_string(), iid));
+    }
+
+    // The film may already exist under its IMDb id without a TMDB id (e.g.
+    // imported from Cinemeta). Reuse it: creating a new row would fail to
+    // claim the IMDb id (unique) and leave the streams unreachable.
+    if let Some(iid) = normalized.external_id("imdb") {
+        let by_imdb: Option<(i32, String, Option<i32>)> = sqlx::query_as(
+            "SELECT m.id, m.title, m.year FROM media m \
+             JOIN media_external_id mei ON mei.media_id = m.id \
+             WHERE mei.provider = 'imdb' AND mei.external_id = $1 AND m.type = $2 LIMIT 1",
+        )
+        .bind(iid)
+        .bind(media_type)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+        if let Some((id, t, y)) = by_imdb {
+            crate::db::store_external_id(pool, id, &match_meta.provider, &match_meta.external_id)
+                .await;
+            link_to_catalogs(pool, id, catalog_ids).await;
+            return External::Found(MediaEntry {
+                id,
+                title: t,
+                year: y,
+            });
+        }
+    }
+
+    let media_id =
+        crate::db::store_media(pool, &normalized, crate::db::StoreMediaOpts::default())
+            .await
+            .ok();
+    let Some(media_id) = media_id else {
+        return External::NoMatch;
+    };
+
+    link_to_catalogs(pool, media_id.0, catalog_ids).await;
+    info!(
+        "media_resolve: created media {} from {} match for '{title}' → '{}'",
+        media_id.0, match_meta.provider, match_meta.title
+    );
+    External::Found(MediaEntry {
+        id: media_id.0,
+        title: match_meta.title,
+        year: match_meta.year,
     })
 }
 
@@ -1978,4 +2094,354 @@ mod prefetch_tests {
             collect_import_prefetch_requests("tt1", "sports", "Match", Some("football"), &[]);
         assert!(reqs.is_empty());
     }
+}
+
+// ---------------------------------------------------------------------------
+// Stub healing (local patch)
+//
+// A "stub" is a media row created when no external metadata matched (often
+// because TamilMV/MovieRulz post a film before TMDB/IMDb list it). Stubs have
+// no external ids, so Stremio — which asks by IMDb id — can never reach their
+// streams, and the exact-title step above kept feeding new streams into them.
+// These helpers re-resolve a stub and fold it into the real media row.
+// ---------------------------------------------------------------------------
+
+/// Hours between automatic re-resolution attempts for the same stub.
+const STUB_RETRY_HOURS: i32 = 20;
+
+/// True when the media row has no external ids at all.
+pub async fn is_stub(pool: &PgPool, media_id: i32) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT NOT EXISTS (SELECT 1 FROM media_external_id WHERE media_id = $1)",
+    )
+    .bind(media_id)
+    .fetch_one(pool)
+    .await
+    .unwrap_or(false)
+}
+
+/// Strip punctuation and trailing " - subtitle" so TMDB search has a second
+/// chance on titles like "Aadarsha Kutumbam House No: 47".
+pub fn simplified_title(title: &str) -> Option<String> {
+    let head = title.split(" - ").next().unwrap_or(title);
+    let cleaned: String = head
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c.is_whitespace() { c } else { ' ' })
+        .collect();
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!cleaned.is_empty() && cleaned != title).then_some(cleaned)
+}
+
+/// If `media_id` is a stub, try to resolve it externally and merge it into the
+/// real row. Returns the real row on success. `force` skips the retry throttle.
+#[allow(clippy::too_many_arguments)]
+pub async fn heal_stub(
+    pool: &PgPool,
+    http: &reqwest::Client,
+    media_id: i32,
+    title: &str,
+    year: Option<i32>,
+    is_series: bool,
+    catalog_ids: &[&str],
+    tmdb_api_key: Option<&str>,
+    cinemeta_fallback_enabled: bool,
+    anime_source_order: &[String],
+    metadata_primary_source: &str,
+    force: bool,
+) -> Option<MediaEntry> {
+    if tmdb_api_key.is_none() && !cinemeta_fallback_enabled {
+        return None;
+    }
+    if !is_stub(pool, media_id).await {
+        return None;
+    }
+    // Throttle: claim this attempt atomically so busy crawls don't hammer TMDB.
+    if !force {
+        let claimed = sqlx::query(
+            "UPDATE media SET last_refreshed_at = NOW() WHERE id = $1 AND \
+             (last_refreshed_at IS NULL OR last_refreshed_at < NOW() - make_interval(hours => $2))",
+        )
+        .bind(media_id)
+        .bind(STUB_RETRY_HOURS)
+        .execute(pool)
+        .await
+        .map(|r| r.rows_affected())
+        .unwrap_or(0);
+        if claimed == 0 {
+            return None;
+        }
+    } else {
+        let _ = sqlx::query("UPDATE media SET last_refreshed_at = NOW() WHERE id = $1")
+            .bind(media_id)
+            .execute(pool)
+            .await;
+    }
+
+    let mut candidates = vec![title.to_string()];
+    if let Some(s) = simplified_title(title) {
+        candidates.push(s);
+    }
+    for candidate in &candidates {
+        if let External::Found(target) = resolve_external(
+            pool,
+            http,
+            candidate,
+            year,
+            is_series,
+            catalog_ids,
+            tmdb_api_key,
+            cinemeta_fallback_enabled,
+            anime_source_order,
+            metadata_primary_source,
+        )
+        .await
+        {
+            if target.id == media_id {
+                return Some(target);
+            }
+            match merge_stub_into(pool, media_id, target.id).await {
+                Ok(moved) => {
+                    info!(
+                        "media_resolve: healed stub {media_id} '{title}' → media {} '{}' ({moved} stream links)",
+                        target.id, target.title
+                    );
+                    return Some(target);
+                }
+                Err(e) => {
+                    tracing::warn!("media_resolve: merging stub {media_id} → {} failed: {e}", target.id);
+                    return None;
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Move everything from stub `from` onto `to` and delete the stub.
+/// Refuses to touch a row that has external ids (never deletes real metadata).
+/// Returns the number of stream links moved.
+pub async fn merge_stub_into(pool: &PgPool, from: i32, to: i32) -> Result<u64, sqlx::Error> {
+    if from == to {
+        return Ok(0);
+    }
+    let mut tx = pool.begin().await?;
+    let locked: Option<i32> = sqlx::query_scalar("SELECT id FROM media WHERE id = $1 FOR UPDATE")
+        .bind(from)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let still_stub: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT 1 FROM media_external_id WHERE media_id = $1)",
+    )
+    .bind(from)
+    .fetch_one(&mut *tx)
+    .await?;
+    if locked.is_none() || !still_stub {
+        tx.rollback().await?;
+        return Ok(0);
+    }
+    let moved = sqlx::query(
+        "UPDATE stream_media_link s SET media_id = $2 WHERE media_id = $1 AND NOT EXISTS \
+         (SELECT 1 FROM stream_media_link x WHERE x.media_id = $2 AND x.stream_id = s.stream_id)",
+    )
+    .bind(from)
+    .bind(to)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    sqlx::query(
+        "UPDATE file_media_link f SET media_id = $2 WHERE media_id = $1 AND NOT EXISTS \
+         (SELECT 1 FROM file_media_link x WHERE x.media_id = $2 AND x.file_id = f.file_id \
+          AND x.season_number IS NOT DISTINCT FROM f.season_number \
+          AND x.episode_number IS NOT DISTINCT FROM f.episode_number)",
+    )
+    .bind(from)
+    .bind(to)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO media_catalog_link (media_id, catalog_id) \
+         SELECT $2, catalog_id FROM media_catalog_link WHERE media_id = $1 ON CONFLICT DO NOTHING",
+    )
+    .bind(from)
+    .bind(to)
+    .execute(&mut *tx)
+    .await?;
+    // Keep the scraped title as an alias so search still finds it.
+    sqlx::query(
+        "INSERT INTO aka_title (title, media_id) SELECT m.title, $2 FROM media m \
+         WHERE m.id = $1 AND LOWER(m.title) <> LOWER((SELECT title FROM media WHERE id = $2)) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(from)
+    .bind(to)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE watch_history SET media_id = $2 WHERE media_id = $1")
+        .bind(from)
+        .bind(to)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE playback_tracking SET media_id = $2 WHERE media_id = $1")
+        .bind(from)
+        .bind(to)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM provider_metadata WHERE media_id = $1")
+        .bind(from)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM media WHERE id = $1")
+        .bind(from)
+        .execute(&mut *tx)
+        .await?;
+    refresh_stream_counters(&mut tx, to).await?;
+    tx.commit().await?;
+    Ok(moved)
+}
+
+/// Move one stream (and its files) from media `from` to media `to`.
+pub async fn relink_stream(
+    pool: &PgPool,
+    stream_id: i32,
+    from: i32,
+    to: i32,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE stream_media_link s SET media_id = $3 WHERE stream_id = $1 AND media_id = $2 \
+         AND NOT EXISTS (SELECT 1 FROM stream_media_link x WHERE x.stream_id = $1 AND x.media_id = $3)",
+    )
+    .bind(stream_id)
+    .bind(from)
+    .bind(to)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM stream_media_link WHERE stream_id = $1 AND media_id = $2")
+        .bind(stream_id)
+        .bind(from)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE file_media_link f SET media_id = $3 WHERE media_id = $2 \
+         AND file_id IN (SELECT id FROM stream_file WHERE stream_id = $1) AND NOT EXISTS \
+         (SELECT 1 FROM file_media_link x WHERE x.media_id = $3 AND x.file_id = f.file_id \
+          AND x.season_number IS NOT DISTINCT FROM f.season_number \
+          AND x.episode_number IS NOT DISTINCT FROM f.episode_number)",
+    )
+    .bind(stream_id)
+    .bind(from)
+    .bind(to)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "DELETE FROM file_media_link WHERE media_id = $2 \
+         AND file_id IN (SELECT id FROM stream_file WHERE stream_id = $1)",
+    )
+    .bind(stream_id)
+    .bind(from)
+    .execute(&mut *tx)
+    .await?;
+    refresh_stream_counters(&mut tx, from).await?;
+    refresh_stream_counters(&mut tx, to).await?;
+    tx.commit().await
+}
+
+async fn refresh_stream_counters(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    media_id: i32,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE media SET total_streams = (SELECT COUNT(*) FROM stream_media_link WHERE media_id = $1), \
+         last_stream_added = (SELECT MAX(created_at) FROM stream_media_link WHERE media_id = $1) \
+         WHERE id = $1",
+    )
+    .bind(media_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod stub_heal_tests {
+    use super::simplified_title;
+
+    #[test]
+    fn simplifies_punctuation_and_subtitles() {
+        assert_eq!(
+            simplified_title("Aadarsha Kutumbam House No: 47").as_deref(),
+            Some("Aadarsha Kutumbam House No 47")
+        );
+        assert_eq!(
+            simplified_title("Ganesh - Dust to Stardust").as_deref(),
+            Some("Ganesh")
+        );
+        assert_eq!(simplified_title("Thagappan"), None);
+    }
+}
+
+/// Find the media row for a TMDB id (by its IMDb or TMDB external id), creating
+/// it with full metadata when missing. Used by the coverage hunt.
+pub async fn ensure_media_by_tmdb(
+    pool: &PgPool,
+    http: &reqwest::Client,
+    tmdb_id: i64,
+    is_series: bool,
+    tmdb_api_key: &str,
+) -> Option<(MediaEntry, Option<String>)> {
+    let media_type = if is_series {
+        MediaType::Series
+    } else {
+        MediaType::Movie
+    };
+    let tmdb_str = tmdb_id.to_string();
+    let imdb = crate::scrapers::metadata::imdb_id_from_tmdb(http, &tmdb_str, is_series, tmdb_api_key)
+        .await;
+    let existing: Option<(i32, String, Option<i32>)> = sqlx::query_as(
+        "SELECT m.id, m.title, m.year FROM media m JOIN media_external_id e ON e.media_id = m.id \
+         WHERE m.type = $1 AND ((e.provider = 'imdb' AND e.external_id = $2) \
+                             OR (e.provider = 'tmdb' AND e.external_id = $3)) \
+         ORDER BY (e.provider = 'imdb') DESC LIMIT 1",
+    )
+    .bind(media_type)
+    .bind(imdb.as_deref().unwrap_or(""))
+    .bind(&tmdb_str)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    if let Some((id, title, year)) = existing {
+        if let Some(i) = imdb.as_deref() {
+            crate::db::store_external_id(pool, id, "imdb", i).await;
+        }
+        return Some((MediaEntry { id, title, year }, imdb));
+    }
+    // Stremio needs an IMDb id; without one the row would be unreachable.
+    let imdb = imdb?;
+    let mut normalized = crate::scrapers::metadata::fetch_normalized(
+        http,
+        &import_fetch_ctx(Some(tmdb_api_key), None),
+        "tmdb",
+        &tmdb_str,
+        is_series,
+    )
+    .await?;
+    if normalized.adult {
+        return None;
+    }
+    if normalized.external_id("imdb").is_none() {
+        normalized.external_ids.push(("imdb".to_string(), imdb.clone()));
+    }
+    let id = crate::db::store_media(pool, &normalized, crate::db::StoreMediaOpts::default())
+        .await
+        .ok()?
+        .0;
+    info!("media_resolve: created media {id} for TMDB {tmdb_id} ({imdb})");
+    Some((
+        MediaEntry {
+            id,
+            title: normalized.title.clone(),
+            year: normalized.year,
+        },
+        Some(imdb),
+    ))
 }

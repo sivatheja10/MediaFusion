@@ -109,6 +109,9 @@ impl JobRegistry {
         self.register(Arc::new(TelegramBackupStore));
         self.register(Arc::new(TelegramBackupRestore));
         self.register(Arc::new(BackfillStreamMetadata));
+        self.register(Arc::new(crate::jobs::handlers::coverage::RelinkStubMedia));
+        self.register(Arc::new(crate::jobs::handlers::coverage::RepairMislinkedStreams));
+        self.register(Arc::new(crate::jobs::handlers::coverage::CoverageHunt));
         self.register(Arc::new(ValidateTvStreams));
         self.register(Arc::new(UpdateSeeders));
         self.register(Arc::new(UpdateTvPosters));
