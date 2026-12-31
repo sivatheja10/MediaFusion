@@ -71,6 +71,23 @@ pub struct Canon {
     pub year: Option<i32>,
     /// Popularity signal: the largest rating vote count we were given.
     pub votes: i64,
+    /// Series only: last air year (`None` = still running or unknown).
+    pub end_year: Option<i32>,
+}
+
+/// Series release names often carry the season's air year, not the show's
+/// start year (`Modern Family S06E03 2014`). A stream whose title is the
+/// keeper's and whose year falls inside the keeper's run stays with it.
+pub fn stays_with_series_keeper(keeper: &Canon, title: Option<&str>, year: Option<i32>) -> bool {
+    let (Some(title), Some(year)) = (title, year) else {
+        return false;
+    };
+    if !strict_title_match(title, None, &keeper.title, None) {
+        return false;
+    }
+    let start = keeper.year.unwrap_or(i32::MIN);
+    let end = keeper.end_year.unwrap_or(i32::MAX);
+    year >= start - 1 && year <= end
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -352,11 +369,17 @@ async fn split_row(
             .filter_map(|r| r.vote_count)
             .max()
             .unwrap_or(0) as i64;
+        let end_year = meta
+            .end_date
+            .as_deref()
+            .and_then(|d| d.get(..4))
+            .and_then(|y| y.parse().ok());
         canons.push(Canon {
             imdb: iid.clone(),
             title: meta.title.clone(),
             year: meta.year,
             votes,
+            end_year,
         });
         metas.push(meta);
     }
@@ -388,6 +411,10 @@ async fn split_row(
     let mut staying = 0usize;
     for (sid, name) in &streams {
         let (pt, py) = parse_release(name);
+        if is_series && stays_with_series_keeper(&canons[keeper], pt.as_deref(), py) {
+            staying += 1;
+            continue;
+        }
         match assign_release(pt.as_deref(), py, &canons) {
             Some(idx) if movable.contains(&idx) => per_target.entry(idx).or_default().push(*sid),
             _ => staying += 1,
@@ -671,7 +698,24 @@ mod tests {
             title: title.into(),
             year,
             votes: 0,
+            end_year: None,
         }
+    }
+
+    #[test]
+    fn series_air_year_streams_stay_with_the_keeper() {
+        let keeper = Canon { end_year: Some(2020), ..v("tt1442437", "Modern Family", Some(2009), 500000) };
+        assert!(stays_with_series_keeper(&keeper, Some("Modern Family"), Some(2014)));
+        assert!(!stays_with_series_keeper(&keeper, Some("Modern Family"), Some(2024)));
+        assert!(!stays_with_series_keeper(&keeper, Some("Modern Family"), None));
+        let who = Canon { end_year: Some(2022), ..v("tt0436992", "Doctor Who", Some(2005), 300000) };
+        // Classic-era release names still go to the 1963 show.
+        assert!(!stays_with_series_keeper(&who, Some("Doctor Who"), Some(1963)));
+        // Still running (no end year): everything from its start stays.
+        let running = v("tt1", "Survivor", Some(2000), 1000);
+        assert!(stays_with_series_keeper(&running, Some("Survivor"), Some(2023)));
+        // A different title never stays because of the year.
+        assert!(!stays_with_series_keeper(&who, Some("Doctor Who Confidential"), Some(2010)));
     }
 
     fn v(imdb: &str, title: &str, year: Option<i32>, votes: i64) -> Canon {
