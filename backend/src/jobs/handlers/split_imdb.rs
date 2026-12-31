@@ -19,7 +19,14 @@
 //!      matched stream/file links and aliases, and refreshes counters.
 //!
 //! Non-keeper ids whose metadata cannot be fetched (or that are indistinct
-//! from the keeper) are left on the row untouched.
+//! from the keeper) are left on the row, unless `prune` is set and the keeper
+//! is well established (TMDB-anchored or ≥ `KEEPER_MIN_VOTES` votes): then
+//! they are copied into `split_pruned_imdb_link` and removed from the row, so
+//! the row ends with exactly one IMDb id (upstream 6.3.0's `uq_media_imdb`
+//! migration otherwise strips *every* IMDb id from a row that still has two).
+//!
+//! Rows that also carry other provider ids are only examined with
+//! `include_linked`; a TMDB id on the row then decides the keeper outright.
 //!
 //! Dry-run by default: `mediafusion-worker --run-job split_multi_imdb_media`.
 
@@ -53,6 +60,13 @@ pub struct SplitArgs {
     /// descending `total_streams` order either way).
     #[serde(default)]
     pub min_streams: i32,
+    /// Also examine rows that carry non-IMDb provider ids (tmdb/tvdb, anime ids).
+    #[serde(default)]
+    pub include_linked: bool,
+    /// Remove leftover non-keeper ids (unfetchable / indistinct) from rows whose
+    /// keeper is well established; they are kept in `split_pruned_imdb_link`.
+    #[serde(default)]
+    pub prune: bool,
 }
 fn d_limit() -> i64 {
     200
@@ -73,6 +87,8 @@ pub struct Canon {
     pub votes: i64,
     /// Series only: last air year (`None` = still running or unknown).
     pub end_year: Option<i32>,
+    /// TMDB id the metadata lookup mapped this IMDb id to.
+    pub tmdb: Option<String>,
 }
 
 /// Series release names often carry the season's air year, not the show's
@@ -117,6 +133,29 @@ pub fn pick_keeper_for(
     is_series: bool,
     canons: &[Canon],
 ) -> Keeper {
+    pick_keeper_anchored(row_title, row_year, is_series, &[], canons)
+}
+
+/// [`pick_keeper_for`], but a TMDB id already on the row decides first: the one
+/// IMDb id that maps to it is the row's identity, whatever the titles say.
+pub fn pick_keeper_anchored(
+    row_title: &str,
+    row_year: Option<i32>,
+    is_series: bool,
+    row_tmdb: &[String],
+    canons: &[Canon],
+) -> Keeper {
+    if !row_tmdb.is_empty() {
+        let hits: Vec<usize> = canons
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.tmdb.as_ref().is_some_and(|t| row_tmdb.contains(t)))
+            .map(|(i, _)| i)
+            .collect();
+        if let [i] = hits.as_slice() {
+            return Keeper::One(*i);
+        }
+    }
     if !is_series {
         return pick_keeper(row_title, row_year, canons);
     }
@@ -134,6 +173,13 @@ pub fn pick_keeper_for(
     same.sort_by_key(|&i| std::cmp::Reverse(canons[i].votes));
     let (top, second) = (canons[same[0]].votes, canons[same[1]].votes);
     if top >= KEEPER_MIN_VOTES && top >= KEEPER_LEAD * second.max(1) {
+        return Keeper::One(same[0]);
+    }
+    // Two well-known same-name shows (One Piece anime vs live action): the
+    // most-voted one wins only if the row's own year is also its start year.
+    // The year alone is not trusted (see Supernatural 1977 above).
+    let lead = &canons[same[0]];
+    if top >= KEEPER_MIN_VOTES && top > second && row_year.is_some() && lead.year == row_year {
         Keeper::One(same[0])
     } else {
         Keeper::Ambiguous
@@ -210,6 +256,7 @@ struct Totals {
     split_rows: usize,
     moved_streams: usize,
     detached_ids: usize,
+    pruned_ids: usize,
     skipped: BTreeMap<&'static str, usize>,
 }
 impl Totals {
@@ -235,8 +282,8 @@ impl JobHandler for SplitMultiImdbMedia {
 
     async fn run(&self, args: Self::Args, ctx: JobCtx) -> Result<(), JobError> {
         let pool = &ctx.state.pool;
-        // Rows with >1 IMDb id and no other provider ids (anime rows carry
-        // mal/kitsu/anilist ids we cannot attribute safely).
+        // Rows with >1 IMDb id; rows that also carry other provider ids only
+        // with `include_linked` (a TMDB id then anchors the keeper).
         let rows: Vec<(i32, String, Option<i32>, bool)> = sqlx::query_as(
             "SELECT m.id, m.title, m.year, m.type::text = 'SERIES' FROM media m \
              WHERE m.id IN (SELECT media_id FROM media_external_id WHERE provider = 'imdb' \
@@ -244,19 +291,23 @@ impl JobHandler for SplitMultiImdbMedia {
                AND m.type::text IN ('MOVIE', 'SERIES') \
                AND COALESCE(m.is_user_created, false) = false \
                AND COALESCE(m.total_streams, 0) >= $1 \
-               AND NOT EXISTS (SELECT 1 FROM media_external_id e \
-                               WHERE e.media_id = m.id AND e.provider <> 'imdb') \
+               AND ($3 OR NOT EXISTS (SELECT 1 FROM media_external_id e \
+                               WHERE e.media_id = m.id AND e.provider <> 'imdb')) \
              ORDER BY COALESCE(m.total_streams, 0) DESC, m.id LIMIT $2",
         )
         .bind(args.min_streams)
         .bind(args.limit)
+        .bind(args.include_linked)
         .fetch_all(pool)
         .await?;
         info!(
-            "split_multi_imdb_media: {} polluted rows (dry_run={}, min_streams={})",
+            "split_multi_imdb_media: {} polluted rows (dry_run={}, min_streams={}, \
+             include_linked={}, prune={})",
             rows.len(),
             args.dry_run,
-            args.min_streams
+            args.min_streams,
+            args.include_linked,
+            args.prune
         );
 
         let mut t = Totals::default();
@@ -264,14 +315,21 @@ impl JobHandler for SplitMultiImdbMedia {
             if ctx.is_cancelled() {
                 return Err(JobError::Cancelled);
             }
-            match split_row(&ctx, *media_id, title, *year, *is_series, args.dry_run).await {
-                Ok(Outcome::Split { moved, detached }) => {
+            match split_row(&ctx, *media_id, title, *year, *is_series, &args).await {
+                Ok(Outcome::Split {
+                    moved,
+                    detached,
+                    pruned,
+                }) => {
                     t.split_rows += 1;
                     t.moved_streams += moved;
                     t.detached_ids += detached;
+                    t.pruned_ids += pruned;
                 }
                 Ok(Outcome::Skipped(reason)) => {
-                    info!("split_multi_imdb_media: skip media {media_id} '{title}' ({year:?}): {reason}");
+                    info!(
+                        "split_multi_imdb_media: skip media {media_id} '{title}' ({year:?}): {reason}"
+                    );
                     t.skip(reason);
                 }
                 Err(e) => {
@@ -297,11 +355,12 @@ impl JobHandler for SplitMultiImdbMedia {
             .join(", ");
         info!(
             "split_multi_imdb_media: finished{} — split {} rows, moved {} streams, detached {} ids, \
-             skipped {} ({reasons})",
+             pruned {} ids, skipped {} ({reasons})",
             if args.dry_run { " (dry run)" } else { "" },
             t.split_rows,
             t.moved_streams,
             t.detached_ids,
+            t.pruned_ids,
             t.skipped.values().sum::<usize>()
         );
         Ok(())
@@ -309,7 +368,11 @@ impl JobHandler for SplitMultiImdbMedia {
 }
 
 enum Outcome {
-    Split { moved: usize, detached: usize },
+    Split {
+        moved: usize,
+        detached: usize,
+        pruned: usize,
+    },
     Skipped(&'static str),
 }
 
@@ -319,8 +382,9 @@ async fn split_row(
     row_title: &str,
     row_year: Option<i32>,
     is_series: bool,
-    dry_run: bool,
+    args: &SplitArgs,
 ) -> Result<Outcome, sqlx::Error> {
+    let dry_run = args.dry_run;
     let pool = &ctx.state.pool;
     let cfg = &ctx.state.config;
     let media_type = if is_series {
@@ -339,6 +403,12 @@ async fn split_row(
     if imdb_ids.len() < 2 {
         return Ok(Outcome::Skipped("already_clean"));
     }
+    let row_tmdb: Vec<String> = sqlx::query_scalar(
+        "SELECT external_id FROM media_external_id WHERE media_id = $1 AND provider = 'tmdb'",
+    )
+    .bind(media_id)
+    .fetch_all(pool)
+    .await?;
 
     // 1. Canonical metadata per id (same media type as the row only).
     let fctx = crate::scrapers::metadata::FetchCtx::with_tmdb_tvdb(
@@ -380,21 +450,45 @@ async fn split_row(
             year: meta.year,
             votes,
             end_year,
+            tmdb: meta.external_id("tmdb").map(str::to_string),
         });
         metas.push(meta);
     }
     let unfetched = imdb_ids.len() - canons.len();
 
     // 2. Keeper.
-    let keeper = match pick_keeper_for(row_title, row_year, is_series, &canons) {
+    let keeper = match pick_keeper_anchored(row_title, row_year, is_series, &row_tmdb, &canons) {
         Keeper::One(k) => k,
-        Keeper::NoMatch if canons.is_empty() => return Ok(Outcome::Skipped("metadata_unavailable")),
+        Keeper::NoMatch if canons.is_empty() => {
+            return Ok(Outcome::Skipped("metadata_unavailable"));
+        }
         Keeper::NoMatch => return Ok(Outcome::Skipped("no_keeper")),
         Keeper::Ambiguous => return Ok(Outcome::Skipped("ambiguous_keeper")),
     };
     let movable = movable_targets(keeper, &canons);
-    if movable.is_empty() {
-        return Ok(Outcome::Skipped("nothing_distinct"));
+    // Leftovers: ids we could not fetch, or could not tell from the keeper.
+    let anchored = canons[keeper]
+        .tmdb
+        .as_ref()
+        .is_some_and(|t| row_tmdb.contains(t));
+    let established = anchored || canons[keeper].votes >= KEEPER_MIN_VOTES;
+    let prunable: Vec<String> = if args.prune && established {
+        imdb_ids
+            .iter()
+            .filter(|iid| {
+                *iid != &canons[keeper].imdb && !movable.iter().any(|&m| &canons[m].imdb == *iid)
+            })
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if movable.is_empty() && prunable.is_empty() {
+        return Ok(Outcome::Skipped(if args.prune && !established {
+            "keeper_not_established"
+        } else {
+            "nothing_distinct"
+        }));
     }
 
     // 3. Stream assignment.
@@ -484,15 +578,26 @@ async fn split_row(
         .collect::<Vec<_>>()
         .join("; ");
     let k = &canons[keeper];
+    let pruned_note = if prunable.is_empty() {
+        String::new()
+    } else {
+        format!("; prune {}", prunable.join(","))
+    };
     if dry_run {
         info!(
             "split_multi_imdb_media: would split media {media_id} '{row_title}' ({row_year:?}) \
-             keeper {} '{}' ({:?}): {summary}; {staying} streams stay; {unfetched} ids left untouched",
-            k.imdb, k.title, k.year
+             keeper {} '{}' ({:?}{}, {} votes): {summary}; {staying} streams stay; \
+             {unfetched} ids unfetched{pruned_note}",
+            k.imdb,
+            k.title,
+            k.year,
+            if anchored { ", tmdb-anchored" } else { "" },
+            k.votes
         );
         return Ok(Outcome::Split {
             moved,
             detached: targets.len(),
+            pruned: prunable.len(),
         });
     }
 
@@ -584,11 +689,35 @@ async fn split_row(
         refresh_counters(&mut tx, target_id).await?;
         created.push((target_id, t.meta.clone()));
     }
+    for iid in &prunable {
+        sqlx::query(
+            "INSERT INTO split_pruned_imdb_link (media_id, external_id, keeper_imdb, created_at) \
+             SELECT media_id, external_id, $3, created_at FROM media_external_id \
+             WHERE provider = 'imdb' AND external_id = $1 AND media_id = $2",
+        )
+        .bind(iid)
+        .bind(media_id)
+        .bind(&k.imdb)
+        .execute(&mut *tx)
+        .await?;
+        let removed = sqlx::query(
+            "DELETE FROM media_external_id WHERE provider = 'imdb' AND external_id = $1 AND media_id = $2",
+        )
+        .bind(iid)
+        .bind(media_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if removed != 1 {
+            tx.rollback().await?;
+            return Ok(Outcome::Skipped("ids_changed"));
+        }
+    }
     refresh_counters(&mut tx, media_id).await?;
     tx.commit().await?;
     info!(
         "split_multi_imdb_media: split media {media_id} '{row_title}' ({row_year:?}) keeper {}: \
-         {summary}; {staying} streams stay",
+         {summary}; {staying} streams stay{pruned_note}",
         k.imdb
     );
 
@@ -609,7 +738,11 @@ async fn split_row(
             warn!("split_multi_imdb_media: enriching media {id}: {e}");
         }
     }
-    Ok(Outcome::Split { moved, detached })
+    Ok(Outcome::Split {
+        moved,
+        detached,
+        pruned: prunable.len(),
+    })
 }
 
 async fn insert_media(
@@ -699,27 +832,61 @@ mod tests {
             year,
             votes: 0,
             end_year: None,
+            tmdb: None,
         }
     }
 
     #[test]
     fn series_air_year_streams_stay_with_the_keeper() {
-        let keeper = Canon { end_year: Some(2020), ..v("tt1442437", "Modern Family", Some(2009), 500000) };
-        assert!(stays_with_series_keeper(&keeper, Some("Modern Family"), Some(2014)));
-        assert!(!stays_with_series_keeper(&keeper, Some("Modern Family"), Some(2024)));
-        assert!(!stays_with_series_keeper(&keeper, Some("Modern Family"), None));
-        let who = Canon { end_year: Some(2022), ..v("tt0436992", "Doctor Who", Some(2005), 300000) };
+        let keeper = Canon {
+            end_year: Some(2020),
+            ..v("tt1442437", "Modern Family", Some(2009), 500000)
+        };
+        assert!(stays_with_series_keeper(
+            &keeper,
+            Some("Modern Family"),
+            Some(2014)
+        ));
+        assert!(!stays_with_series_keeper(
+            &keeper,
+            Some("Modern Family"),
+            Some(2024)
+        ));
+        assert!(!stays_with_series_keeper(
+            &keeper,
+            Some("Modern Family"),
+            None
+        ));
+        let who = Canon {
+            end_year: Some(2022),
+            ..v("tt0436992", "Doctor Who", Some(2005), 300000)
+        };
         // Classic-era release names still go to the 1963 show.
-        assert!(!stays_with_series_keeper(&who, Some("Doctor Who"), Some(1963)));
+        assert!(!stays_with_series_keeper(
+            &who,
+            Some("Doctor Who"),
+            Some(1963)
+        ));
         // Still running (no end year): everything from its start stays.
         let running = v("tt1", "Survivor", Some(2000), 1000);
-        assert!(stays_with_series_keeper(&running, Some("Survivor"), Some(2023)));
+        assert!(stays_with_series_keeper(
+            &running,
+            Some("Survivor"),
+            Some(2023)
+        ));
         // A different title never stays because of the year.
-        assert!(!stays_with_series_keeper(&who, Some("Doctor Who Confidential"), Some(2010)));
+        assert!(!stays_with_series_keeper(
+            &who,
+            Some("Doctor Who Confidential"),
+            Some(2010)
+        ));
     }
 
     fn v(imdb: &str, title: &str, year: Option<i32>, votes: i64) -> Canon {
-        Canon { votes, ..c(imdb, title, year) }
+        Canon {
+            votes,
+            ..c(imdb, title, year)
+        }
     }
 
     #[test]
@@ -729,13 +896,19 @@ mod tests {
             v("tt0396375", "Supernatural", Some(1977), 40),
             v("tt0460681", "Supernatural", Some(2005), 6000),
         ];
-        assert_eq!(pick_keeper_for("Supernatural", Some(1977), true, &sn), Keeper::One(1));
+        assert_eq!(
+            pick_keeper_for("Supernatural", Some(1977), true, &sn),
+            Keeper::One(1)
+        );
         let office = vec![
             v("tt0112108", "The Office", Some(1995), 50),
             v("tt0290978", "The Office", Some(2001), 1200),
             v("tt0386676", "The Office", Some(2005), 4500),
         ];
-        assert_eq!(pick_keeper_for("The Office", Some(1995), true, &office), Keeper::One(2));
+        assert_eq!(
+            pick_keeper_for("The Office", Some(1995), true, &office),
+            Keeper::One(2)
+        );
     }
 
     #[test]
@@ -744,12 +917,65 @@ mod tests {
             v("tt8594324", "Ghosts", Some(2019), 900),
             v("tt11379026", "Ghosts", Some(2021), 1500),
         ];
-        assert_eq!(pick_keeper_for("Ghosts", Some(2019), true, &ghosts), Keeper::Ambiguous);
-        let unknown = vec![v("tt1", "Evil", Some(2019), 0), v("tt2", "Evil", Some(2003), 0)];
-        assert_eq!(pick_keeper_for("Evil", None, true, &unknown), Keeper::Ambiguous);
+        assert_eq!(
+            pick_keeper_for("Ghosts", Some(2019), true, &ghosts),
+            Keeper::Ambiguous
+        );
+        let unknown = vec![
+            v("tt1", "Evil", Some(2019), 0),
+            v("tt2", "Evil", Some(2003), 0),
+        ];
+        assert_eq!(
+            pick_keeper_for("Evil", None, true, &unknown),
+            Keeper::Ambiguous
+        );
         // A single same-title id still wins without votes (Fear the Walking Dead).
         let cs = walking_dead();
-        assert_eq!(pick_keeper_for("Fear the Walking Dead", None, true, &cs), Keeper::One(2));
+        assert_eq!(
+            pick_keeper_for("Fear the Walking Dead", None, true, &cs),
+            Keeper::One(2)
+        );
+    }
+
+    #[test]
+    fn row_tmdb_id_anchors_the_keeper() {
+        let mut cs = vec![
+            v("tt0120338", "Titanic", Some(1997), 26000),
+            v("tt0046435", "Titanic", Some(1953), 300),
+        ];
+        cs[0].tmdb = Some("597".into());
+        cs[1].tmdb = Some("16535".into());
+        // The row's year says 1953, but its TMDB id is the 1997 film.
+        assert_eq!(
+            pick_keeper_anchored("Titanic", Some(1953), false, &["597".into()], &cs),
+            Keeper::One(0)
+        );
+        // An unknown TMDB id falls back to the title/year rule.
+        assert_eq!(
+            pick_keeper_anchored("Titanic", Some(1953), false, &["1".into()], &cs),
+            Keeper::One(1)
+        );
+    }
+
+    #[test]
+    fn popular_same_name_shows_break_ties_on_the_row_year() {
+        let op = vec![
+            v("tt0388629", "One Piece", Some(1999), 2500),
+            v("tt11737520", "One Piece", Some(2023), 1400),
+        ];
+        assert_eq!(
+            pick_keeper_for("ONE PIECE", Some(1999), true, &op),
+            Keeper::One(0)
+        );
+        // The year must belong to the most-voted show, else still ambiguous.
+        assert_eq!(
+            pick_keeper_for("ONE PIECE", Some(2023), true, &op),
+            Keeper::Ambiguous
+        );
+        assert_eq!(
+            pick_keeper_for("ONE PIECE", None, true, &op),
+            Keeper::Ambiguous
+        );
     }
 
     #[test]
@@ -758,7 +984,10 @@ mod tests {
             v("tt5950044", "Superman", Some(2025), 300),
             v("tt0078346", "Superman", Some(1978), 3000),
         ];
-        assert_eq!(pick_keeper_for("Superman", Some(2025), false, &superman), Keeper::One(0));
+        assert_eq!(
+            pick_keeper_for("Superman", Some(2025), false, &superman),
+            Keeper::One(0)
+        );
     }
 
     fn walking_dead() -> Vec<Canon> {
@@ -777,14 +1006,20 @@ mod tests {
     #[test]
     fn keeper_is_the_strict_title_match() {
         let cs = walking_dead();
-        assert_eq!(pick_keeper("Fear the Walking Dead", None, &cs), Keeper::One(2));
+        assert_eq!(
+            pick_keeper("Fear the Walking Dead", None, &cs),
+            Keeper::One(2)
+        );
 
         let first48 = vec![
             c("tt0423652", "The First 48", Some(2004)),
             c("tt13423730", "The First 48: Missing Persons", Some(2020)),
             c("tt1996507", "After the First 48", Some(2010)),
         ];
-        assert_eq!(pick_keeper("After the First 48", None, &first48), Keeper::One(2));
+        assert_eq!(
+            pick_keeper("After the First 48", None, &first48),
+            Keeper::One(2)
+        );
     }
 
     #[test]
@@ -794,7 +1029,10 @@ mod tests {
             c("tt0078346", "Superman", Some(1978)),
             c("tt0040852", "Superman", Some(1948)),
         ];
-        assert_eq!(pick_keeper("Superman", Some(2025), &superman), Keeper::One(0));
+        assert_eq!(
+            pick_keeper("Superman", Some(2025), &superman),
+            Keeper::One(0)
+        );
         // Without a row year every Superman matches → cannot tell.
         assert_eq!(pick_keeper("Superman", None, &superman), Keeper::Ambiguous);
     }
@@ -806,7 +1044,10 @@ mod tests {
             c("tt37593192", "Bad Day", Some(2026)),
             c("tt0878649", "Bad Day", Some(2008)),
         ];
-        assert_eq!(pick_keeper("Bad Day", Some(2026), &bad_day), Keeper::Ambiguous);
+        assert_eq!(
+            pick_keeper("Bad Day", Some(2026), &bad_day),
+            Keeper::Ambiguous
+        );
         let cs = walking_dead();
         assert_eq!(pick_keeper("Something Else", None, &cs), Keeper::NoMatch);
     }
@@ -830,25 +1071,46 @@ mod tests {
         let twd = Some("tt1520211".to_string());
         let ftwd = Some("tt3743822".to_string());
         let city = Some("tt18546730".to_string());
-        assert_eq!(assign("The.Walking.Dead.S08E11.1080p.WEB.H264-DEFLATE.mkv", &cs), twd);
         assert_eq!(
-            assign("The.Walking.Dead.2010.S11E01.Ger.Eng.DL.EAC3.1080p.AMZN.WEB.H265-ZeroTwo.mkv", &cs),
+            assign("The.Walking.Dead.S08E11.1080p.WEB.H264-DEFLATE.mkv", &cs),
             twd
         );
         assert_eq!(
-            assign("The Walking Dead S04E11 Claimed 1080p DSNP WEB-DL DDP5 1 H 264-FLUX.mkv", &cs),
+            assign(
+                "The.Walking.Dead.2010.S11E01.Ger.Eng.DL.EAC3.1080p.AMZN.WEB.H265-ZeroTwo.mkv",
+                &cs
+            ),
             twd
         );
-        assert_eq!(assign("The Walking Dead Dead City S03E07 720p WEB H264-JFF", &cs), city);
         assert_eq!(
-            assign("The.Walking.Dead.Dead.City.S02.1080p.AMZN.WEB-DL.DDP5.1.H.264.DUAL-C76", &cs),
+            assign(
+                "The Walking Dead S04E11 Claimed 1080p DSNP WEB-DL DDP5 1 H 264-FLUX.mkv",
+                &cs
+            ),
+            twd
+        );
+        assert_eq!(
+            assign("The Walking Dead Dead City S03E07 720p WEB H264-JFF", &cs),
             city
         );
         assert_eq!(
-            assign("Fear.the.Walking.Dead.S04E09.People.Like.Us.1080p.AMZN.WEB-DL.DDP5.1.H.264-INFLATE.mkv", &cs),
+            assign(
+                "The.Walking.Dead.Dead.City.S02.1080p.AMZN.WEB-DL.DDP5.1.H.264.DUAL-C76",
+                &cs
+            ),
+            city
+        );
+        assert_eq!(
+            assign(
+                "Fear.the.Walking.Dead.S04E09.People.Like.Us.1080p.AMZN.WEB-DL.DDP5.1.H.264-INFLATE.mkv",
+                &cs
+            ),
             ftwd
         );
-        assert_eq!(assign("Fear the Walking Dead S01E03  2015 HDTV x264 - BATV", &cs), ftwd);
+        assert_eq!(
+            assign("Fear the Walking Dead S01E03  2015 HDTV x264 - BATV", &cs),
+            ftwd
+        );
     }
 
     #[test]
@@ -858,15 +1120,26 @@ mod tests {
             c("tt0078346", "Superman", Some(1978)),
         ];
         assert_eq!(
-            assign("Superman.1978.1080p.HMAX.WEB-DL.DDP.5.1.H.264-PiRaTeS.mkv", &cs).as_deref(),
+            assign(
+                "Superman.1978.1080p.HMAX.WEB-DL.DDP.5.1.H.264-PiRaTeS.mkv",
+                &cs
+            )
+            .as_deref(),
             Some("tt0078346")
         );
         assert_eq!(
-            assign("Superman.2025.MULTi.2160p.iT.WEB-DL.DV.HDR.H265.DDP5.1.Atmos-K83.mkv", &cs).as_deref(),
+            assign(
+                "Superman.2025.MULTi.2160p.iT.WEB-DL.DV.HDR.H265.DDP5.1.Atmos-K83.mkv",
+                &cs
+            )
+            .as_deref(),
             Some("tt5950044")
         );
         // No year → matches both → stays put.
-        assert_eq!(assign("Superman S02e32  The Defeat Of Superman  Dvdrip  Xvid", &cs), None);
+        assert_eq!(
+            assign("Superman S02e32  The Defeat Of Superman  Dvdrip  Xvid", &cs),
+            None
+        );
         // Year matching neither → stays put.
         assert_eq!(assign("superman.1987.india.hindi.480p-O64.mp4", &cs), None);
     }
@@ -874,7 +1147,10 @@ mod tests {
     #[test]
     fn unrelated_or_unparseable_streams_stay() {
         let cs = walking_dead();
-        assert_eq!(assign("Some.Other.Show.S01E01.1080p.WEB.H264-GRP", &cs), None);
+        assert_eq!(
+            assign("Some.Other.Show.S01E01.1080p.WEB.H264-GRP", &cs),
+            None
+        );
         assert_eq!(assign_release(None, None, &cs), None);
     }
 
@@ -882,8 +1158,23 @@ mod tests {
     fn aliases_follow_only_their_own_title() {
         let cs = walking_dead();
         let keeper = &cs[2];
-        assert!(aka_follows("The Walking Dead Dead City", &cs[0], keeper, "Fear the Walking Dead"));
-        assert!(!aka_follows("The Walking Dead Dead City", &cs[1], keeper, "Fear the Walking Dead"));
-        assert!(!aka_follows("Fear the Walking Dead", &cs[1], keeper, "Fear the Walking Dead"));
+        assert!(aka_follows(
+            "The Walking Dead Dead City",
+            &cs[0],
+            keeper,
+            "Fear the Walking Dead"
+        ));
+        assert!(!aka_follows(
+            "The Walking Dead Dead City",
+            &cs[1],
+            keeper,
+            "Fear the Walking Dead"
+        ));
+        assert!(!aka_follows(
+            "Fear the Walking Dead",
+            &cs[1],
+            keeper,
+            "Fear the Walking Dead"
+        ));
     }
 }
