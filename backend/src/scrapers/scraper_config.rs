@@ -13,11 +13,31 @@ use tracing::{info, warn};
 
 use crate::state::AppState;
 
-const CACHE_KEY: &str = "scraper_config";
+pub const CACHE_KEY: &str = "scraper_config";
 const CACHE_TTL_SECS: i64 = 3600;
 
 /// Load the full scraper config document (Redis cache → remote/local source).
 pub async fn load(state: &AppState) -> Value {
+    let mut config = load_base(state).await;
+    apply_domain_overrides(&state.redis, &mut config).await;
+    config
+}
+
+/// Local patch: homepages found by the `domain_watch` job win over the file.
+async fn apply_domain_overrides(redis: &fred::clients::Client, config: &mut Value) {
+    use fred::prelude::HashesInterface;
+    let overrides: std::collections::HashMap<String, String> = redis
+        .hgetall(crate::jobs::handlers::domain_watch::OVERRIDE_KEY)
+        .await
+        .unwrap_or_default();
+    for (key, homepage) in overrides {
+        if let Some(site) = config.get_mut(&key).and_then(Value::as_object_mut) {
+            site.insert("homepage".into(), Value::String(homepage));
+        }
+    }
+}
+
+async fn load_base(state: &AppState) -> Value {
     if let Some(cached) = read_cache(&state.redis).await {
         return cached;
     }

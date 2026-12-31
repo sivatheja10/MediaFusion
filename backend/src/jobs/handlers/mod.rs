@@ -3,6 +3,7 @@ pub mod backfill_stream_metadata;
 pub mod background_search;
 pub mod cleanup;
 pub mod coverage;
+pub mod domain_watch;
 pub mod daily_digest;
 pub mod discover_prewarm;
 pub mod dmm_hashlist;
