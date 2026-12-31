@@ -16,6 +16,7 @@ pub mod poster_nsfw_scan;
 pub mod prowlarr_feed;
 pub mod rss_feed;
 pub mod spiders;
+pub mod split_imdb;
 pub mod telegram_backup_ops;
 pub mod telegram_bg;
 pub mod telegram_catalog_cleanup;
