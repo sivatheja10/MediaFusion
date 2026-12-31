@@ -64,6 +64,8 @@ pub fn build(proxy_url: Option<&str>, keepalive_secs: u64) -> reqwest::Client {
     let ka = Duration::from_secs(keepalive_secs);
     let mut builder = reqwest::Client::builder()
         .default_headers(browser_headers::default_client_headers())
+        .no_gzip()
+        .no_brotli()
         .http1_only()
         .timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(10))
@@ -88,6 +90,9 @@ pub fn build_debrid(proxy_url: Option<&str>, keepalive_secs: u64) -> reqwest::Cl
     let ka = Duration::from_secs(keepalive_secs);
     let mut builder = reqwest::Client::builder()
         .default_headers(browser_headers::api_client_headers())
+        // Local: the Surfshark/gluetun egress truncates compressed bodies at ~16 KB.
+        .no_gzip()
+        .no_brotli()
         .http1_only()
         .timeout(Duration::from_secs(90))
         .connect_timeout(Duration::from_secs(15))
