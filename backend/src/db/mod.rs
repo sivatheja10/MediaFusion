@@ -64,7 +64,7 @@ pub use metadata_model::{
     NormalizedMetadata, NormalizedRating, NormalizedSeason, NormalizedTrailer, StoreMediaOpts,
 };
 pub use metadata_store::{
-    find_existing_media, link_genre, link_to_catalogs, replace_catalogs_for_media,
+    find_existing_media, link_genre, link_to_catalogs, replace_catalogs_for_media, try_link_to_catalogs,
     set_external_id_for_media, store_external_id, store_media, upsert_primary_image,
     upsert_series_episode,
 };
