@@ -69,6 +69,8 @@ pub struct Canon {
     pub imdb: String,
     pub title: String,
     pub year: Option<i32>,
+    /// Popularity signal: the largest rating vote count we were given.
+    pub votes: i64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -76,6 +78,49 @@ pub enum Keeper {
     One(usize),
     NoMatch,
     Ambiguous,
+}
+
+/// A clear popularity winner needs this many votes and this lead over the runner-up.
+const KEEPER_MIN_VOTES: i64 = 100;
+const KEEPER_LEAD: i64 = 3;
+
+/// Which id keeps the row (and every stream a release name can't attribute).
+///
+/// Series: among ids whose title matches the row (year ignored), the clearly
+/// most popular one. A polluted series row often carries the year of an
+/// obscure same-name title (a 1977 TV film, a foreign remake), while year-less
+/// episode names (`Supernatural S05E03`) belong to the popular show. No clear
+/// winner → ambiguous, skip.
+///
+/// Movies: the one id whose title and year match the row (film rows and
+/// release names carry reliable years).
+pub fn pick_keeper_for(
+    row_title: &str,
+    row_year: Option<i32>,
+    is_series: bool,
+    canons: &[Canon],
+) -> Keeper {
+    if !is_series {
+        return pick_keeper(row_title, row_year, canons);
+    }
+    let mut same: Vec<usize> = canons
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| strict_title_match(row_title, None, &c.title, None))
+        .map(|(i, _)| i)
+        .collect();
+    match same.len() {
+        0 => return Keeper::NoMatch,
+        1 => return Keeper::One(same[0]),
+        _ => {}
+    }
+    same.sort_by_key(|&i| std::cmp::Reverse(canons[i].votes));
+    let (top, second) = (canons[same[0]].votes, canons[same[1]].votes);
+    if top >= KEEPER_MIN_VOTES && top >= KEEPER_LEAD * second.max(1) {
+        Keeper::One(same[0])
+    } else {
+        Keeper::Ambiguous
+    }
 }
 
 /// The one canonical entry whose title (and year, when both known) strictly
@@ -301,17 +346,24 @@ async fn split_row(
         if meta.external_id("imdb").is_none() {
             meta.external_ids.push(("imdb".to_string(), iid.clone()));
         }
+        let votes = meta
+            .ratings
+            .iter()
+            .filter_map(|r| r.vote_count)
+            .max()
+            .unwrap_or(0) as i64;
         canons.push(Canon {
             imdb: iid.clone(),
             title: meta.title.clone(),
             year: meta.year,
+            votes,
         });
         metas.push(meta);
     }
     let unfetched = imdb_ids.len() - canons.len();
 
     // 2. Keeper.
-    let keeper = match pick_keeper(row_title, row_year, &canons) {
+    let keeper = match pick_keeper_for(row_title, row_year, is_series, &canons) {
         Keeper::One(k) => k,
         Keeper::NoMatch if canons.is_empty() => return Ok(Outcome::Skipped("metadata_unavailable")),
         Keeper::NoMatch => return Ok(Outcome::Skipped("no_keeper")),
@@ -431,7 +483,22 @@ async fn split_row(
             return Ok(Outcome::Skipped("row_changed"));
         }
     }
+    // The row now stands for the keeper: take its year (a polluted row often
+    // carried the year of an obscure same-name title).
+    let keeper_year = canons[keeper].year;
+    if keeper_year.is_some() && keeper_year != row_year {
+        sqlx::query("UPDATE media SET year = $2, updated_at = NOW() WHERE id = $1")
+            .bind(media_id)
+            .bind(keeper_year)
+            .execute(&mut *tx)
+            .await?;
+    }
     let mut created: Vec<(i32, NormalizedMetadata)> = Vec::new();
+    // Refresh the row's own metadata (poster, overview…) from the keeper when
+    // it was standing in for a different same-name title.
+    if keeper_year.is_some() && keeper_year != row_year {
+        created.push((media_id, metas[keeper].clone()));
+    }
     let (mut moved, mut detached) = (0usize, 0usize);
     for t in &targets {
         let c = &canons[t.canon_idx];
@@ -603,7 +670,51 @@ mod tests {
             imdb: imdb.into(),
             title: title.into(),
             year,
+            votes: 0,
         }
+    }
+
+    fn v(imdb: &str, title: &str, year: Option<i32>, votes: i64) -> Canon {
+        Canon { votes, ..c(imdb, title, year) }
+    }
+
+    #[test]
+    fn series_keeper_is_the_clearly_popular_same_title_show() {
+        // Row carries the 1977 TV film's year; episodes belong to the 2005 show.
+        let sn = vec![
+            v("tt0396375", "Supernatural", Some(1977), 40),
+            v("tt0460681", "Supernatural", Some(2005), 6000),
+        ];
+        assert_eq!(pick_keeper_for("Supernatural", Some(1977), true, &sn), Keeper::One(1));
+        let office = vec![
+            v("tt0112108", "The Office", Some(1995), 50),
+            v("tt0290978", "The Office", Some(2001), 1200),
+            v("tt0386676", "The Office", Some(2005), 4500),
+        ];
+        assert_eq!(pick_keeper_for("The Office", Some(1995), true, &office), Keeper::One(2));
+    }
+
+    #[test]
+    fn series_keeper_needs_a_clear_lead() {
+        let ghosts = vec![
+            v("tt8594324", "Ghosts", Some(2019), 900),
+            v("tt11379026", "Ghosts", Some(2021), 1500),
+        ];
+        assert_eq!(pick_keeper_for("Ghosts", Some(2019), true, &ghosts), Keeper::Ambiguous);
+        let unknown = vec![v("tt1", "Evil", Some(2019), 0), v("tt2", "Evil", Some(2003), 0)];
+        assert_eq!(pick_keeper_for("Evil", None, true, &unknown), Keeper::Ambiguous);
+        // A single same-title id still wins without votes (Fear the Walking Dead).
+        let cs = walking_dead();
+        assert_eq!(pick_keeper_for("Fear the Walking Dead", None, true, &cs), Keeper::One(2));
+    }
+
+    #[test]
+    fn movie_keeper_keeps_the_year_rule() {
+        let superman = vec![
+            v("tt5950044", "Superman", Some(2025), 300),
+            v("tt0078346", "Superman", Some(1978), 3000),
+        ];
+        assert_eq!(pick_keeper_for("Superman", Some(2025), false, &superman), Keeper::One(0));
     }
 
     fn walking_dead() -> Vec<Canon> {
