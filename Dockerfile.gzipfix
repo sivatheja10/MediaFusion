@@ -27,7 +27,7 @@ RUN groupadd -r mediafusion && useradd --no-log-init -r -g mediafusion -m -d /ho
 COPY --from=rustbuild --chown=mediafusion:mediafusion /src/backend/target/release/mediafusion-api    /usr/local/bin/mediafusion-api
 COPY --from=rustbuild --chown=mediafusion:mediafusion /src/backend/target/release/mediafusion-worker /usr/local/bin/mediafusion-worker
 COPY --chown=mediafusion:mediafusion . /mediafusion
-ARG VERSION=6.1.5-mdbfix-coverage
+ARG VERSION=6.1.5-mdbfix-coverage2
 ENV VERSION=${VERSION}
 USER mediafusion
 EXPOSE 8000

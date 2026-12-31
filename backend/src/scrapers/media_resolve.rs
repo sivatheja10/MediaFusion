@@ -356,6 +356,38 @@ pub async fn resolve_external(
     anime_source_order: &[String],
     metadata_primary_source: &str,
 ) -> External {
+    resolve_external_gated(
+        pool,
+        http,
+        title,
+        year,
+        is_series,
+        catalog_ids,
+        tmdb_api_key,
+        cinemeta_fallback_enabled,
+        anime_source_order,
+        metadata_primary_source,
+        &|_| true,
+    )
+    .await
+}
+
+/// Like [`resolve_external`], but `gate` must accept the external match before
+/// any row is reused or created (used by stub healing).
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_external_gated(
+    pool: &PgPool,
+    http: &reqwest::Client,
+    title: &str,
+    year: Option<i32>,
+    is_series: bool,
+    catalog_ids: &[&str],
+    tmdb_api_key: Option<&str>,
+    cinemeta_fallback_enabled: bool,
+    anime_source_order: &[String],
+    metadata_primary_source: &str,
+    gate: &(dyn Fn(&crate::scrapers::metadata::MetadataMatch) -> bool + Sync),
+) -> External {
     let media_type = if is_series {
         MediaType::Series
     } else {
@@ -375,6 +407,13 @@ pub async fn resolve_external(
     else {
         return External::NoMatch;
     };
+    if !gate(&meta) {
+        debug!(
+            "media_resolve: rejected external match '{}' ({:?}) for '{title}'",
+            meta.title, meta.year
+        );
+        return External::NoMatch;
+    }
     debug!(
         "media_resolve: external match '{}' ({:?}) via {} for '{title}'",
         meta.title, meta.year, meta.provider
@@ -2182,7 +2221,10 @@ pub async fn heal_stub(
         candidates.push(s);
     }
     for candidate in &candidates {
-        if let External::Found(target) = resolve_external(
+        let gate = |m: &crate::scrapers::metadata::MetadataMatch| {
+            strict_title_match(title, year, &m.title, m.year)
+        };
+        if let External::Found(target) = resolve_external_gated(
             pool,
             http,
             candidate,
@@ -2193,6 +2235,7 @@ pub async fn heal_stub(
             cinemeta_fallback_enabled,
             anime_source_order,
             metadata_primary_source,
+            &gate,
         )
         .await
         {
@@ -2377,6 +2420,81 @@ mod stub_heal_tests {
         );
         assert_eq!(simplified_title("Thagappan"), None);
     }
+
+    #[test]
+    fn strict_match_accepts_true_matches() {
+        use super::strict_title_match as m;
+        assert!(m("Lets Make A Deal", None, "Let's Make a Deal", Some(1984)));
+        assert!(m("Blue Box", Some(2024), "Blue Box", Some(2024)));
+        assert!(m("The Walking Dead Dead City", None, "The Walking Dead: Dead City", Some(2023)));
+        assert!(m("Americas Funniest Home Videos", None, "America's Funniest Home Videos", Some(1989)));
+        assert!(m(
+            "Aadarsha Kutumbam House No: 47",
+            Some(2026),
+            "Aadarsha Kutumbam House No: 47 - AK 47",
+            Some(2026)
+        ));
+    }
+
+    #[test]
+    fn strict_match_rejects_the_bad_merges() {
+        use super::strict_title_match as m;
+        assert!(!m("Match Of The Day", None, "Match of the Day at 50", Some(2014)));
+        assert!(!m("The Daily Show", None, "The Daily Object Show: Evil Never Dies", None));
+        assert!(!m("Seth Meyers", None, "Seth Meyers: Lobby Baby", None));
+        assert!(!m("Formula 1 Dutch Grand Prix 2026", Some(2026), "M-1 Grand Prix", None));
+        assert!(!m("Fair City", None, "Fair City: The Ten Commandments", None));
+        assert!(!m("Nations Dumbest", None, "Kuromukuro", None));
+        assert!(!m("Gladiator 2", None, "Gladiator Episode 2", None));
+        assert!(!m("BIGG BOSS", Some(2026), "Bigg Boss the Common Man", Some(2026)));
+        assert!(!m("Hail Mary", Some(2026), "Hail Mary", Some(1985)));
+        // subtitle tolerance needs known, agreeing years
+        assert!(!m("Fair City", None, "Fair City - Christmas", None));
+    }
+}
+
+/// Normalise a title for strict comparison: lowercase, "&" -> "and",
+/// punctuation dropped, whitespace collapsed, leading "the " removed.
+pub fn norm_title(t: &str) -> String {
+    let t = t.to_lowercase().replace('&', " and ");
+    // Apostrophes join ("Let's" == "Lets"); other punctuation separates.
+    let cleaned: String = t
+        .chars()
+        .filter(|c| !matches!(c, '\'' | '’' | '`'))
+        .map(|c| if c.is_alphanumeric() || c.is_whitespace() { c } else { ' ' })
+        .collect();
+    let joined = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    joined.strip_prefix("the ").map(str::to_string).unwrap_or(joined)
+}
+
+/// Strict "same title" test used before merging or moving streams.
+/// Exact normalised equality, years within 1 when both known. A " - subtitle"
+/// on the candidate is tolerated only when both years are known and agree.
+pub fn strict_title_match(
+    ours: &str,
+    our_year: Option<i32>,
+    cand: &str,
+    cand_year: Option<i32>,
+) -> bool {
+    let years = match (our_year, cand_year) {
+        (Some(a), Some(b)) => Some((a - b).abs() <= 1),
+        _ => None,
+    };
+    if years == Some(false) {
+        return false;
+    }
+    let (o, c) = (norm_title(ours), norm_title(cand));
+    if o.is_empty() {
+        return false;
+    }
+    if o == c {
+        return true;
+    }
+    years == Some(true)
+        && cand
+            .split(" - ")
+            .next()
+            .is_some_and(|head| head != cand && norm_title(head) == o)
 }
 
 /// Find the media row for a TMDB id (by its IMDb or TMDB external id), creating

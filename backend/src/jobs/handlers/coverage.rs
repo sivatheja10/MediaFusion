@@ -180,7 +180,12 @@ impl JobHandler for RepairMislinkedStreams {
                 continue;
             };
             let year = parsed.year.or(Some(*stream_year));
-            let target = media_resolve::find_or_create_media_strict(
+            // Only a TMDB match whose title strictly equals the release title
+            // (and whose year agrees) may receive the stream.
+            let gate = |m: &crate::scrapers::metadata::MetadataMatch| {
+                media_resolve::strict_title_match(&title, year, &m.title, m.year)
+            };
+            let target = match media_resolve::resolve_external_gated(
                 pool,
                 &ctx.state.http,
                 &title,
@@ -191,8 +196,13 @@ impl JobHandler for RepairMislinkedStreams {
                 cfg.imdb_cinemeta_fallback_enabled,
                 &cfg.anime_metadata_source_order,
                 &cfg.metadata_primary_source,
+                &gate,
             )
-            .await;
+            .await
+            {
+                media_resolve::External::Found(t) => Some(t),
+                _ => None,
+            };
             match target {
                 Some(t)
                     if t.id != *media_id
